@@ -1,7 +1,7 @@
 'use strict';
 const $=id=>document.getElementById(id);
 const patterns=[[[4]],[[4],[2,2]],[[2,2],[1,1,1,1]],[[2,-2],[-2,2],[4],[-4],[2,2]],[[4],[2,2],[1,1,1,1],[2,1,1],[1,1,2],[-2,2],[2,-2]]];
-let groups=[],notes=[],ctx=null,stream=null,analyser=null,frame=0,run=null,timers=[],sources=[],last=-Infinity,armed=true,strikes=0;
+let groups=[],notes=[],ctx=null,stream=null,analyser=null,micSource=null,frame=0,run=null,timers=[],sources=[],last=-Infinity,armed=true,strikes=0,ambient=0,peakRecent=0,lastBeatFlash=0;
 const status=(id,msg)=>$(id).textContent=msg;
 function bpm(){const n=+($('bpm').value);const v=Math.max(40,Math.min(180,Number.isFinite(n)&&n?n:60));$('bpm').value=v;return v;}
 function generate(){if(run)return;groups=[];const opts=patterns[+$('level').value];for(let i=0;i<+$('bars').value*4;i++)groups.push([...opts[Math.floor(Math.random()*opts.length)]]);render();status('runStatus','Exercício pronto. Ouça o exemplo ou inicie a avaliação.');}
@@ -13,9 +13,27 @@ function stopAudio(){timers.forEach(clearTimeout);timers=[];sources.forEach(s=>{
 $('soundTest').onclick=async()=>{try{stopAudio();await audio();let t=ctx.currentTime+.04;tone(t,440,.35);tone(t+.4,660,.35);drum(t+.8);status('audioStatus','Som enviado: dois tons e uma batida de caixa. Verifique o volume de mídia.');}catch(e){status('audioStatus','Erro de som: '+e.message);}};
 $('demo').onclick=async()=>{if(run)return;try{stopAudio();await audio();const beat=60/bpm(),t=ctx.currentTime+.1;notes.forEach(n=>drum(t+n.tick/4*beat));status('audioStatus','Demonstração em reprodução.');timers.push(setTimeout(()=>status('audioStatus','Demonstração finalizada.'),(groups.length*beat+.3)*1000));}catch(e){status('audioStatus','Erro de reprodução: '+e.message);}};
 $('stopAudio').onclick=stopAudio;
-function stopMic(){if(frame)cancelAnimationFrame(frame);frame=0;if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;analyser=null;$('meter').value=0;status('micStatus','Microfone desativado.');}
-async function activateMic(){if(stream)return;try{if(!isSecureContext)throw Error('Abra pelo HTTPS do GitHub Pages.');if(!navigator.mediaDevices?.getUserMedia)throw Error('getUserMedia não disponível neste navegador.');const media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});stream=media;await audio();analyser=ctx.createAnalyser();analyser.fftSize=1024;analyser.smoothingTimeConstant=.15;ctx.createMediaStreamSource(stream).connect(analyser);last=-Infinity;armed=true;monitor();status('micStatus','Microfone ativo: bata no pad e confira o medidor.');}catch(e){if(stream)stopMic();status('micStatus','Falha de microfone ('+(e.name||'erro')+'): '+e.message+'. Se a permissão estiver negada, libere o microfone nos ajustes do navegador e do aparelho.');}}
-function monitor(){if(!analyser)return;const a=new Float32Array(analyser.fftSize);function loop(){if(!analyser)return;analyser.getFloatTimeDomainData(a);let peak=0;for(let i=0;i<a.length;i++)peak=Math.max(peak,Math.abs(a[i]));$('meter').value=peak;let th=+$('sens').value,now=ctx.currentTime;if(peak<th*.52)armed=true;if(armed&&peak>=th&&now-last>.085){armed=false;last=now;strikes++;status('micCount','Batidas captadas: '+strikes);if(run&&now>=run.start-.12&&now<=run.end+.15)run.actual.push(now-(+$('delay').value)/1000);}frame=requestAnimationFrame(loop);}frame=requestAnimationFrame(loop);}
+function stopMic(){if(frame)cancelAnimationFrame(frame);frame=0;if(micSource){try{micSource.disconnect();}catch(e){}micSource=null;}if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;analyser=null;$('meter').value=0;$('meter').max=1;status('micStatus','Microfone desativado.');status('micLive','Sem sinal de entrada.');}
+async function activateMic(){if(stream)return;try{if(!isSecureContext)throw Error('Abra pelo HTTPS do GitHub Pages.');if(!navigator.mediaDevices?.getUserMedia)throw Error('getUserMedia não disponível neste navegador.');status('micStatus','Solicitando permissão ao navegador...');const media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});stream=media;await audio();analyser=ctx.createAnalyser();analyser.fftSize=1024;analyser.smoothingTimeConstant=0;micSource=ctx.createMediaStreamSource(stream);micSource.connect(analyser);last=-Infinity;armed=true;ambient=0;peakRecent=0;monitor();const track=stream.getAudioTracks()[0];status('micStatus','Microfone ativo ('+(track?.label||'entrada padrão')+'). Bata no pad; observe o sinal em tempo real.');track?.addEventListener('ended',()=>{if(stream)stopMic();});}catch(e){if(stream)stopMic();status('micStatus','Falha de microfone ('+(e.name||'erro')+'): '+e.message+'. Verifique as permissões do site e as configurações de privacidade do dispositivo.');}}
+function monitor(){if(!analyser)return;const a=new Float32Array(analyser.fftSize);
+function loop(){if(!analyser)return;
+analyser.getFloatTimeDomainData(a);
+let peak=0,sum=0;for(let i=0;i<a.length;i++){const v=a[i];peak=Math.max(peak,Math.abs(v));sum+=v*v;}
+const rms=Math.sqrt(sum/a.length),now=ctx.currentTime,th=+$('sens').value;
+// Uma batida curta pode durar menos que um frame. Usamos pico + RMS em vez de RMS isolado.
+const magnitude=Math.max(peak,rms*2.5);
+peakRecent=Math.max(peakRecent*.92,magnitude);
+const pct=Math.round(Math.min(100,magnitude*1000)/10);
+$('meter').max=Math.max(.12,peakRecent*1.15,th*2);$('meter').value=magnitude;
+status('micLive','Sinal: '+pct.toFixed(1)+'% · Limiar: '+(th*100).toFixed(1)+'% · '+(magnitude>=th?'ACIMA':'abaixo')+' do limite');
+if(magnitude<th*.55)armed=true;
+if(armed&&magnitude>=th&&now-last>.095){armed=false;last=now;strikes++;lastBeatFlash=now;status('micCount','Batidas captadas: '+strikes+' · ÚLTIMA BATIDA RECONHECIDA ✓');
+if(run&&now>=run.start-.12&&now<=run.end+.15)run.actual.push(now-(+$('delay').value)/1000);
+}
+if(now-lastBeatFlash>.8&&strikes>0)status('micCount','Batidas captadas: '+strikes);
+frame=requestAnimationFrame(loop);}frame=requestAnimationFrame(loop);
+}
+$('calibrate').onclick=()=>{const v=Math.max(.005,Math.min(.30,peakRecent*.42));$('sens').value=v;status('micStatus','Sensibilidade ajustada para '+(v*100).toFixed(1)+'%. Teste novas batidas. Se não captar, reduza manualmente o limite.');};
 $('micTest').onclick=activateMic;$('micStop').onclick=()=>{if(run)stopEvaluation();stopMic();};
 function stopEvaluation(){if(run){clearInterval(run.timer);run=null;}stopAudio();status('runStatus','Avaliação interrompida.');}
 $('stop').onclick=stopEvaluation;
